@@ -4,7 +4,7 @@ uGum synchronizes video files uploaded to Umbraco with Gumlet. When an Umbraco i
 
 ## Requirements
 
-- Umbraco CMS 19.0.0-rc1 and .NET 11
+- Umbraco CMS 19.0.0 and .NET 11
 - A Gumlet Video workspace
 - A Gumlet API key with permission to create, read, and delete video assets
 - The Gumlet video source ID used for ingestion

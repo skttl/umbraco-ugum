@@ -1,6 +1,6 @@
 # Umbraco 19 RC
 
-`main` targets Umbraco and uSync `19.0.0-rc1`. The Umbraco 18 code is preserved on `v18/main` at `fe45313`.
+`main` targets Umbraco `19.0.0`. The test site uses uSync `19.0.0-rc1`. The Umbraco 18 code is preserved on `v18/main` at `fe45313`.
 
 ## Build
 
