@@ -16,22 +16,18 @@ public class GumletApiController : GumletApiControllerBase
 
     [HttpGet("status")]
     [ProducesResponseType<AssetStatus>(StatusCodes.Status200OK)]
-    public async Task<AssetStatus> GetStatus(string assetId)
-    {
-        var asset = await _gumletService.GetAsset(assetId);
-        if (asset == null)
-        {
-            return AssetStatus.NotFound;
-        }
+    public Task<AssetStatus> GetStatus(string assetId) =>
+        AssetStatuses.Get(_gumletService, assetId, HttpContext?.RequestAborted ?? default);
 
-        return asset.Status?.ToLowerInvariant() switch
+    [HttpGet("sync/{jobId:guid}")]
+    public IActionResult GetSync(Guid jobId, [FromServices] SyncStore store)
+    {
+        var result = store.Result(jobId);
+        return result == null ? NoContent() : Ok(new
         {
-            "created" or "pre-queued" or "upload-pending" or "uploaded" or "queued" or
-            "downloading" or "downloaded" or "processing" or "processed" or
-            "stream-ready" or "repackaging" => AssetStatus.Preparing,
-            "errored" or "error" => AssetStatus.Errored,
-            "ready" => AssetStatus.Ready,
-            _ => AssetStatus.Unknown,
-        };
+            assetId = result.GumletAssetId,
+            playbackUrl = result.PlaybackUrl,
+            failed = result.Failed
+        });
     }
 }

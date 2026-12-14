@@ -11,6 +11,20 @@ namespace uGum.NotificationHandlers;
 
 public abstract class NotificationHandlerBase
 {
+    protected SyncStore? Store { get; init; }
+    private readonly Dictionary<Guid, string?> _aliases = [];
+
+    protected async Task ProcessBatch(IEnumerable<IContentBase> nodes,
+        Func<IContentBase, Task<bool>> process, CancellationToken token)
+    {
+        _aliases.Clear();
+        foreach (var node in nodes)
+        {
+            token.ThrowIfCancellationRequested();
+            await process(node);
+        }
+    }
+
     private readonly ILogger<NotificationHandlerBase> _logger;
     private readonly IDataTypeService _dataTypeService;
     private readonly IGumletService _gumletService;
@@ -75,23 +89,15 @@ public abstract class NotificationHandlerBase
 
         foreach (var gumletSyncProperty in gumletSyncProperties)
         {
-            var dataType = await _dataTypeService.GetAsync(
-                gumletSyncProperty.PropertyType.DataTypeKey
-            );
-
-            if (
-                dataType is null
-                || dataType.ConfigurationData.TryGetValue(
-                    Constants.UploadPropertyAlias,
-                    out var value
-                )
-                    is false
-                || value is not string uploadPropertyAlias
-                || string.IsNullOrWhiteSpace(uploadPropertyAlias)
-            )
+            var key = gumletSyncProperty.PropertyType.DataTypeKey;
+            if (!_aliases.TryGetValue(key, out var uploadPropertyAlias))
             {
-                continue;
+                var dataType = await _dataTypeService.GetAsync(key);
+                uploadPropertyAlias = dataType?.ConfigurationData.TryGetValue(Constants.UploadPropertyAlias, out var alias) == true
+                    ? alias as string : null;
+                _aliases[key] = uploadPropertyAlias;
             }
+            if (string.IsNullOrWhiteSpace(uploadPropertyAlias)) continue;
 
             var existingStringValue = node.GetValue<string>(gumletSyncProperty.Alias);
 
@@ -101,52 +107,34 @@ public abstract class NotificationHandlerBase
                     ? JsonSerializer.Deserialize<GumletValue>(existingStringValue)
                     : null;
 
-            var canContinue =
-                node.IsPropertyDirty(uploadPropertyAlias)
-                || existingValue?.Src != node.GetValue<string>(uploadPropertyAlias);
-
-            if (canContinue == false)
-            {
+            var src = node.GetValue<string>(uploadPropertyAlias);
+            if (!node.IsPropertyDirty(uploadPropertyAlias) && existingValue?.Src == src
+                && !(existingValue?.JobId is Guid job && Store?.Result(job)?.Failed == true))
                 continue;
-            }
 
-            if (string.IsNullOrWhiteSpace(existingValue?.GumletAssetId) is false)
+            GumletValue? next = null;
+            if (Store != null)
             {
-                await _gumletService.DeleteAsset(existingValue.GumletAssetId);
-                node.SetValue(gumletSyncProperty.Alias, null);
-                isUpdated = true;
+                next = Store.Schedule(node, gumletSyncProperty.Alias, uploadPropertyAlias, src, existingValue);
             }
-
-            using (MemoryStream ms = new MemoryStream())
+            else
             {
-                var fileStream = _mediaFileManager.GetFile(node, out var _, uploadPropertyAlias);
-                fileStream.CopyTo(ms);
-                var byteArray = ms.ToArray();
-
-                if (byteArray is not null && byteArray.Length > 0)
+                // Preserve direct invocation through the original handler constructors.
+                if (!string.IsNullOrWhiteSpace(src))
                 {
-                    var asset = await _gumletService.CreateAsset(
-                        byteArray,
-                        node.Name,
-                        node.CreatorId.ToString(),
-                        node.GetUdi().ToString().EnsureEndsWith($"/{uploadPropertyAlias}")
-                    );
-
-                    node.SetValue(
-                        gumletSyncProperty.Alias,
-                        JsonSerializer.Serialize(
-                            new GumletValue()
-                            {
-                                GumletAssetId = asset.AssetId,
-                                PlaybackUrl = asset.Output?.PlaybackUrl,
-                                Src = node.GetValue<string>(uploadPropertyAlias),
-                            }
-                        )
-                    );
-
-                    isUpdated = true;
+                    var (asset, hash) = await SyncWorker.Upload(_mediaFileManager, _gumletService, node,
+                        uploadPropertyAlias, existingValue ?? new GumletValue(), default);
+                    if (asset == null) continue;
+                    if (asset.Output?.PlaybackUrl == null)
+                        asset = await _gumletService.GetAsset(asset.AssetId!) ?? throw new InvalidOperationException();
+                    next = new GumletValue { Src = src, GumletAssetId = asset.AssetId,
+                        PlaybackUrl = asset.Output?.PlaybackUrl, Sha256 = hash };
                 }
+                if (!string.IsNullOrWhiteSpace(existingValue?.GumletAssetId))
+                    await _gumletService.DeleteAsset(existingValue.GumletAssetId);
             }
+            node.SetValue(gumletSyncProperty.Alias, next == null ? null : JsonSerializer.Serialize(next));
+            isUpdated = true;
         }
 
         return isUpdated;
@@ -167,10 +155,6 @@ public abstract class NotificationHandlerBase
 
         foreach (var gumletSyncProperty in gumletSyncProperties)
         {
-            var dataType = await _dataTypeService.GetAsync(
-                gumletSyncProperty.PropertyType.DataTypeKey
-            );
-
             var existingStringValue = node.GetValue<string>(gumletSyncProperty.Alias);
 
             var existingValue =
@@ -179,12 +163,13 @@ public abstract class NotificationHandlerBase
                     ? JsonSerializer.Deserialize<GumletValue>(existingStringValue)
                     : null;
 
-            if (existingValue is null || existingValue.GumletAssetId.IsNullOrWhiteSpace())
+            if (existingValue is null || (existingValue.JobId == null && existingValue.GumletAssetId.IsNullOrWhiteSpace()))
             {
                 continue;
             }
 
-            await _gumletService.DeleteAsset(existingValue.GumletAssetId);
+            if (Store != null) Store.Schedule(node, gumletSyncProperty.Alias, "", null, existingValue);
+            else if (existingValue.GumletAssetId != null) await _gumletService.DeleteAsset(existingValue.GumletAssetId);
             node.SetValue(gumletSyncProperty.Alias, null);
             isUpdated = true;
         }

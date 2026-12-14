@@ -31,6 +31,15 @@ public sealed class GumletService : IGumletService
 
     public async Task<GumletAsset> CreateAsset(byte[] bytes, string? title = null, string? creatorId = null, string? externalId = null, CancellationToken cancellationToken = default)
     {
+        using var stream = new MemoryStream(bytes, writable: false);
+        var asset = await Upload(stream, bytes.Length, title, creatorId, externalId, cancellationToken);
+        return await GetAsset(asset.AssetId!, cancellationToken)
+            ?? throw new InvalidOperationException($"Gumlet asset '{asset.AssetId}' could not be read after upload.");
+    }
+
+    internal async Task<GumletAsset> Upload(Stream stream, long length, string? title, string? creatorId,
+        string? externalId, CancellationToken cancellationToken)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(_settings.ApiKey);
         ArgumentException.ThrowIfNullOrWhiteSpace(_settings.SourceId);
         var request = new CreateUploadRequest
@@ -46,18 +55,30 @@ public sealed class GumletService : IGumletService
             ?? throw new InvalidOperationException("Gumlet returned an empty asset response.");
         ArgumentException.ThrowIfNullOrWhiteSpace(asset.UploadUrl);
         ArgumentException.ThrowIfNullOrWhiteSpace(asset.AssetId);
-        using var content = new ByteArrayContent(bytes);
+        using var content = new StreamContent(stream);
+        content.Headers.ContentLength = length;
         content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-        using var uploadResponse = await _httpClientFactory.CreateClient("GumletUpload").PutAsync(asset.UploadUrl, content, cancellationToken);
-        uploadResponse.EnsureSuccessStatusCode();
-        return await GetAsset(asset.AssetId, cancellationToken)
-            ?? throw new InvalidOperationException($"Gumlet asset '{asset.AssetId}' could not be read after upload.");
+        using var client = _httpClientFactory.CreateClient("GumletUpload");
+        client.Timeout = TimeSpan.FromMinutes(30);
+        try
+        {
+            using var uploadResponse = await client.PutAsync(asset.UploadUrl, content, cancellationToken);
+            uploadResponse.EnsureSuccessStatusCode();
+            return asset;
+        }
+        catch
+        {
+            try { await DeleteAsset(asset.AssetId, CancellationToken.None); }
+            catch (HttpRequestException) { /* Preserve the original upload failure. */ }
+            throw;
+        }
     }
 
     public async Task DeleteAsset(string assetId, CancellationToken cancellationToken = default)
     {
         using var response = await _client.DeleteAsync($"v1/video/assets/{assetId}", cancellationToken);
         if (response.StatusCode != System.Net.HttpStatusCode.NotFound) response.EnsureSuccessStatusCode();
+        await AssetStatuses.Invalidate(assetId);
     }
 
     private sealed class CreateUploadRequest
